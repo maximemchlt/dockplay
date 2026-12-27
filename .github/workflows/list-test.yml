@@ -1,0 +1,18 @@
+# rustyfiles' own test of its add-on list, with DockPlay's entry in it.
+name: rustyfiles list test
+on:
+  push:
+    branches: [rustyfiles-list-test]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: maximemchlt/rustyfiles
+          ref: dockplay
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: git log -1 --format=%H; Select-String -Path addons.json -Pattern '"id": "dockplay"'
+      - run: cargo test -p rf-app --lib addons_page
