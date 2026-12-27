@@ -14,5 +14,7 @@ jobs:
           repository: maximemchlt/rustyfiles
           ref: dockplay
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: git log -1 --format=%H; Select-String -Path addons.json -Pattern '"id": "dockplay"'
+      - run: |
+          git log -1 --format=%H
+          Select-String -Path addons.json -Pattern 'dockplay-0.1.0-x64.zip'
       - run: cargo test -p rf-app --lib addons_page
