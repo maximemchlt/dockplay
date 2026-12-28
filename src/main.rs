@@ -8,6 +8,7 @@ mod media;
 mod source;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -31,6 +32,8 @@ const CLASS: PCWSTR = w!("DockPlay.Capsule");
 const PREVIEW_CLASS: PCWSTR = w!("DockPlay.Preview");
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_NAME: PCWSTR = w!("DockPlay");
+const SETTINGS: PCWSTR = w!(r"Software\DockPlay");
+const SOURCES: PCWSTR = w!("Sources");
 /// The media thread has something new in `TRACK`.
 const WM_TRACK: u32 = WM_APP + 1;
 const TICK: usize = 1;
@@ -77,6 +80,8 @@ static TRACK: Mutex<Option<Track>> = Mutex::new(None);
 struct App {
     hwnd: HWND,
     media: Sender<Msg>,
+    /// The player picked in the menu.
+    chosen: Option<String>,
     painter: Option<draw::Painter>,
     track: Option<Track>,
     transition: Option<TrackTransition>,
@@ -125,6 +130,7 @@ fn main() -> Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         if std::env::args().any(|a| a == "--uninstall") {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, SETTINGS);
             return set_autostart(false);
         }
         if FindWindowW(CLASS, None).is_ok() {
@@ -144,7 +150,7 @@ fn main() -> Result<()> {
         let hwnd = CreateWindowExW(ex, CLASS, w!("DockPlay"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)?;
         let preview = CreateWindowExW(ex, PREVIEW_CLASS, w!("DockPlay"), WS_POPUP, 0, 0, 1, 1, Some(hwnd), None, Some(instance), None)?;
         let to = hwnd.0 as isize;
-        let media = media::follow(move |t| {
+        let media = media::follow(media::Wish { hidden: hidden(&sources()), ..Default::default() }, move |t| {
             *TRACK.lock().unwrap_or_else(|p| p.into_inner()) = t;
             let _ = PostMessageW(Some(HWND(to as _)), WM_TRACK, WPARAM(0), LPARAM(0));
         });
@@ -155,6 +161,7 @@ fn main() -> Result<()> {
             *a.borrow_mut() = Some(App {
                 hwnd,
                 media,
+                chosen: None,
                 painter: None,
                 track: None,
                 transition: None,
@@ -723,7 +730,9 @@ fn window_is_above(candidate: HWND, capsule: HWND) -> bool {
     let mut window = capsule;
     // Both windows are topmost. Check their actual order, which RustyFiles can
     // change while showing or repositioning its own backdrop.
-    while let Ok(above) = unsafe { GetWindow(window, GW_HWNDPREV) } {
+    // (the order can change under the walk, which would then never end)
+    for _ in 0..2000 {
+        let Ok(above) = (unsafe { GetWindow(window, GW_HWNDPREV) }) else { break };
         if above == candidate {
             return true;
         }
@@ -822,13 +831,43 @@ fn hand_cursor() {
     }
 }
 
+/// The menu's first player (the one before it is "automatic"), and the first of the shown sources.
+const PLAYER: usize = 101;
+const SOURCE: usize = 1000;
+
 /// The right click's menu. The app is not borrowed while it is open: its messages go on.
 fn menu(hwnd: HWND) {
     let french = APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.look.french));
     let on = autostart();
+    let mut sources = sources();
+    let mut players = media::PLAYERS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    for player in &players {
+        sources.entry(player.clone()).or_insert(true);
+    }
+    players.retain(|p| sources[p]);
+    let (chosen, tell) = APP.with(|a| a.borrow().as_ref().map(|a| (a.chosen.clone(), a.media.clone()))).unzip();
+    let chosen = chosen.flatten().filter(|c| players.contains(c));
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let (start, quit) = if french { (w!("Démarrer avec Windows"), w!("Quitter")) } else { (w!("Start with Windows"), w!("Quit")) };
+        let checked = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
+        if players.len() > 1 {
+            let _ = AppendMenuW(m, checked(chosen.is_none()), PLAYER - 1, if french { w!("Lecteur : automatique") } else { w!("Player: automatic") });
+            for (i, player) in players.iter().enumerate() {
+                let _ = AppendMenuW(m, checked(chosen.as_ref() == Some(player)), PLAYER + i, &label(player));
+            }
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        }
+        if !sources.is_empty() && let Ok(list) = CreatePopupMenu() {
+            let shown = sources.values().filter(|on| **on).count();
+            for (i, (player, on)) in sources.iter().enumerate() {
+                // The last one shown stays: with none, the capsule and this menu would never be back.
+                let last = if *on && shown == 1 { MF_GRAYED } else { MF_ENABLED };
+                let _ = AppendMenuW(list, checked(*on) | last, SOURCE + i, &label(player));
+            }
+            // (it goes with the menu)
+            let _ = AppendMenuW(m, MF_POPUP, list.0 as usize, if french { w!("Sources affichées") } else { w!("Shown sources") });
+        }
         let _ = AppendMenuW(m, if on { MF_CHECKED } else { MF_UNCHECKED }, 1, start);
         let _ = AppendMenuW(m, MF_STRING, 2, quit);
         let mut at = POINT::default();
@@ -844,9 +883,56 @@ fn menu(hwnd: HWND) {
             2 => {
                 let _ = DestroyWindow(hwnd);
             }
+            n if n as usize >= SOURCE => {
+                if let Some(on) = sources.values_mut().nth(n as usize - SOURCE) {
+                    *on = !*on;
+                    if save_sources(&sources).is_ok() && let Some(tell) = &tell {
+                        let _ = tell.send(Msg::Hide(hidden(&sources)));
+                    }
+                }
+            }
+            n if n as usize >= PLAYER - 1 => {
+                let player = players.get((n as usize).wrapping_sub(PLAYER)).cloned();
+                with(|a| a.chosen = player.clone());
+                if let Some(tell) = &tell {
+                    let _ = tell.send(Msg::Choose(player));
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// An app's name in the menu, where an & would underline the next letter.
+fn label(player: &str) -> HSTRING {
+    HSTRING::from(source::app_name(player).replace('&', "&&"))
+}
+
+/// The players the menu lists (app id, shown or not). One that is not in it is shown.
+fn sources() -> BTreeMap<String, bool> {
+    let mut size = 0u32;
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, SETTINGS, SOURCES, RRF_RT_REG_SZ, None, None, Some(&mut size)).is_err() {
+            return BTreeMap::new();
+        }
+        let mut text = vec![0u16; size as usize / 2 + 1];
+        size = text.len() as u32 * 2;
+        if RegGetValueW(HKEY_CURRENT_USER, SETTINGS, SOURCES, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)).is_err() {
+            return BTreeMap::new();
+        }
+        let text = String::from_utf16_lossy(&text);
+        serde_json::from_str(text.trim_end_matches(' ')).unwrap_or_default()
+    }
+}
+
+fn save_sources(sources: &BTreeMap<String, bool>) -> Result<()> {
+    let text = HSTRING::from(serde_json::json!(sources).to_string());
+    let bytes = (text.len() as u32 + 1) * 2;
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS, SOURCES, REG_SZ.0, Some(text.as_ptr().cast()), bytes) }.ok()
+}
+
+fn hidden(sources: &BTreeMap<String, bool>) -> Vec<String> {
+    sources.iter().filter(|(_, on)| !**on).map(|(player, _)| player.clone()).collect()
 }
 
 fn autostart() -> bool {

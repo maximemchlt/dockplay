@@ -2,17 +2,34 @@
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY};
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToString};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
-use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
+use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager, IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, GUID, HSTRING, PCWSTR, PWSTR, Result};
 
 const APP_ID: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5 };
 const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "zen", "brave", "vivaldi", "opera", "chromium", "waterfox", "librewolf"];
+
+/// The name the Start menu gives an app, else what its id says.
+pub fn app_name(app_id: &str) -> String {
+    unsafe {
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(format!(r"shell:AppsFolder\{app_id}")), None)
+            && let Ok(name) = item.GetDisplayName(SIGDN_NORMALDISPLAY)
+        {
+            let text = name.to_string();
+            CoTaskMemFree(Some(name.0.cast()));
+            if let Ok(text) = text {
+                return text;
+            }
+        }
+    }
+    let last = app_id.rsplit(['\\', '!']).next().unwrap_or(app_id);
+    last.strip_suffix(".exe").unwrap_or(last).to_string()
+}
 
 pub fn open(app_id: String, title: String) {
     if app_id.is_empty() {
