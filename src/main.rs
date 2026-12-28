@@ -921,7 +921,7 @@ fn sources() -> BTreeMap<String, bool> {
             return BTreeMap::new();
         }
         let text = String::from_utf16_lossy(&text);
-        serde_json::from_str(text.trim_end_matches(' ')).unwrap_or_default()
+        serde_json::from_str(text.trim_end_matches('\0')).unwrap_or_default()
     }
 }
 
