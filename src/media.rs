@@ -1,6 +1,6 @@
 //! What Windows says is playing (the session its own volume flyout shows). Events, not polling, on a thread of its own.
 
-use std::sync::{Arc, mpsc::{Receiver, Sender, channel}};
+use std::sync::{Arc, Mutex, mpsc::{Receiver, Sender, channel}};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Foundation::TypedEventHandler;
@@ -70,23 +70,42 @@ pub enum Msg {
     Read,
     Press(Button),
     Seek { source: String, position: i64 },
+    /// Follow this player; `None` leaves the choice to Windows.
+    Choose(Option<String>),
+    /// The players to leave out.
+    Hide(Vec<String>),
 }
 
+/// What the user asked for. The chosen player is forgotten when DockPlay ends.
+#[derive(Clone, Default)]
+pub struct Wish {
+    pub chosen: Option<String>,
+    pub hidden: Vec<String>,
+}
+
+/// The players that are open (their app ids), hidden ones too, for the menu.
+pub static PLAYERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// Follows the media session. `tell` runs on the media thread, at every change; `None` means nothing has a session.
-pub fn follow(tell: impl Fn(Option<Track>) + Send + 'static) -> Sender<Msg> {
+pub fn follow(wish: Wish, tell: impl Fn(Option<Track>) + Send + 'static) -> Sender<Msg> {
     let (tx, rx) = channel();
     let wake = tx.clone();
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let _ = run(&wake, &rx, tell);
+        let _ = run(&wake, &rx, wish, tell);
     });
     tx
 }
 
-fn run(wake: &Sender<Msg>, rx: &Receiver<Msg>, tell: impl Fn(Option<Track>)) -> Result<()> {
+fn run(wake: &Sender<Msg>, rx: &Receiver<Msg>, mut wish: Wish, tell: impl Fn(Option<Track>)) -> Result<()> {
     let manager = Manager::RequestAsync()?.join()?;
     let tx = wake.clone();
     manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = tx.send(Msg::Read);
+        Ok(())
+    }))?;
+    let tx = wake.clone();
+    manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
         let _ = tx.send(Msg::Read);
         Ok(())
     }))?;
@@ -94,14 +113,14 @@ fn run(wake: &Sender<Msg>, rx: &Receiver<Msg>, tell: impl Fn(Option<Track>)) -> 
     let mut last = None;
     let _ = wake.send(Msg::Read);
     while let Ok(msg) = rx.recv() {
-        if command(current.as_ref().map(|c| &c.0), msg) {
+        if command(current.as_ref().map(|c| &c.0), msg, &mut wish) {
             continue;
         }
         // The events come in bursts with half-filled properties: wait for the burst to end.
         while let Ok(more) = rx.recv_timeout(Duration::from_millis(100)) {
-            command(current.as_ref().map(|c| &c.0), more);
+            command(current.as_ref().map(|c| &c.0), more, &mut wish);
         }
-        let session = manager.GetCurrentSession().ok();
+        let session = followed(&manager, &wish);
         if session.as_ref() != current.as_ref().map(|c| &c.0) {
             if let Some((old, a, b, timeline)) = current.take() {
                 let _ = old.RemovePlaybackInfoChanged(a);
@@ -135,9 +154,55 @@ fn run(wake: &Sender<Msg>, rx: &Receiver<Msg>, tell: impl Fn(Option<Track>)) -> 
     Ok(())
 }
 
-fn command(session: Option<&Session>, msg: Msg) -> bool {
+/// The session to show, among the ones the user lets in.
+fn followed(manager: &Manager, wish: &Wish) -> Option<Session> {
+    let id = |s: &Session| s.SourceAppUserModelId().unwrap_or_default().to_string();
+    let sessions: Vec<Session> = manager.GetSessions().map(|all| all.into_iter().collect()).unwrap_or_default();
+    let players: Vec<(String, bool)> = sessions.iter().map(|s| {
+        (id(s), s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|p| p == Status::Playing))
+    }).collect();
+    let mut names: Vec<String> = Vec::new();
+    for (name, _) in &players {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    *PLAYERS.lock().unwrap_or_else(|p| p.into_inner()) = names;
+    let current = manager.GetCurrentSession().ok();
+    let current_id = current.as_ref().map(id);
+    match pick(&players, current_id.as_deref(), wish) {
+        // (Windows' own object: it knows which of an app's sessions it means)
+        Some(i) if current_id.as_ref() == Some(&players[i].0) => current,
+        Some(i) => Some(sessions[i].clone()),
+        None => current.filter(|_| current_id.is_some_and(|c| allowed(&c, wish))),
+    }
+}
+
+fn allowed(id: &str, wish: &Wish) -> bool {
+    !wish.hidden.iter().any(|h| h == id)
+}
+
+/// The chosen player while it is there, else Windows' current one, else one that plays, else any.
+fn pick(players: &[(String, bool)], current: Option<&str>, wish: &Wish) -> Option<usize> {
+    let find = |test: &dyn Fn(&str, bool) -> bool| players.iter().position(|(id, playing)| allowed(id, wish) && test(id, *playing));
+    find(&|id, _| wish.chosen.as_deref() == Some(id))
+        .or_else(|| find(&|id, _| current == Some(id)))
+        .or_else(|| find(&|_, playing| playing))
+        .or_else(|| find(&|_, _| true))
+}
+
+/// Does what a message asks; false when the session has to be read again.
+fn command(session: Option<&Session>, msg: Msg, wish: &mut Wish) -> bool {
     match msg {
         Msg::Read => return false,
+        Msg::Choose(player) => {
+            wish.chosen = player;
+            return false;
+        }
+        Msg::Hide(players) => {
+            wish.hidden = players;
+            return false;
+        }
         Msg::Press(button) => press(session, button),
         Msg::Seek { source, position } => {
             if let Some(session) = session
@@ -226,4 +291,22 @@ fn bytes(r: &IRandomAccessStreamReference) -> Result<Vec<u8>> {
     let mut buf = vec![0; got as usize];
     reader.ReadBytes(&mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_followed_player_is_the_chosen_one_and_never_a_hidden_one() {
+        let players = [("Chrome".to_string(), true), ("Spotify.exe".to_string(), false), ("vlc.exe".to_string(), true)];
+        let wish = |chosen: Option<&str>, hide| Wish { chosen: chosen.map(String::from), hidden: if hide { vec!["Chrome".into()] } else { Vec::new() } };
+        assert_eq!(pick(&players, Some("Chrome"), &wish(None, false)), Some(0));
+        assert_eq!(pick(&players, Some("Chrome"), &wish(Some("Spotify.exe"), false)), Some(1));
+        assert_eq!(pick(&players, Some("Chrome"), &wish(Some("closed.exe"), false)), Some(0));
+        assert_eq!(pick(&players, Some("Chrome"), &wish(None, true)), Some(2));
+        assert_eq!(pick(&players, Some("Chrome"), &wish(Some("Chrome"), true)), Some(2));
+        assert_eq!(pick(&players[..2], Some("Chrome"), &wish(None, true)), Some(1));
+        assert_eq!(pick(&players[..1], Some("Chrome"), &wish(None, true)), None);
+    }
 }
