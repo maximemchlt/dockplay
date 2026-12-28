@@ -1,7 +1,7 @@
 //! What Windows says is playing (the session its own volume flyout shows). Events, not polling, on a thread of its own.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::sync::{Arc, mpsc::{Receiver, Sender, channel}};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -16,12 +16,47 @@ use windows::core::Result;
 pub struct Track {
     pub title: String,
     pub artist: String,
+    pub source: String,
+    pub timeline: Option<Timeline>,
     pub playing: bool,
     pub can_previous: bool,
     pub can_toggle: bool,
     pub can_next: bool,
     /// The cover's file as the player gave it (PNG, JPEG...).
-    pub art: Vec<u8>,
+    pub art: Arc<[u8]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Timeline {
+    start: i64,
+    end: i64,
+    position: i64,
+    updated: i64,
+    rate: f64,
+    observed: SystemTime,
+    seek: Option<(i64, i64)>,
+}
+
+impl Timeline {
+    pub fn seek_position(&self, fraction: f32) -> Option<i64> {
+        let (min, max) = self.seek?;
+        let position = self.start + ((self.end - self.start) as f64 * f64::from(fraction.clamp(0.0, 1.0))) as i64;
+        Some(position.clamp(min, max))
+    }
+
+    pub fn seconds(&self, playing: bool) -> (f64, f64) {
+        let duration = (self.end - self.start) as f64 / 10_000_000.0;
+        let elapsed = if !playing {
+            0.0
+        } else if self.updated > 0 {
+            let windows_seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() + 11_644_473_600.0;
+            (windows_seconds - self.updated as f64 / 10_000_000.0).max(0.0)
+        } else {
+            self.observed.elapsed().unwrap_or_default().as_secs_f64()
+        };
+        let position = (self.position - self.start) as f64 / 10_000_000.0 + elapsed * self.rate;
+        (position.clamp(0.0, duration), duration)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +69,7 @@ pub enum Button {
 pub enum Msg {
     Read,
     Press(Button),
+    Seek { source: String, position: i64 },
 }
 
 /// Follows the media session. `tell` runs on the media thread, at every change; `None` means nothing has a session.
@@ -54,25 +90,23 @@ fn run(wake: &Sender<Msg>, rx: &Receiver<Msg>, tell: impl Fn(Option<Track>)) -> 
         let _ = tx.send(Msg::Read);
         Ok(())
     }))?;
-    let mut current: Option<(Session, i64, i64)> = None;
+    let mut current: Option<(Session, i64, i64, i64)> = None;
     let mut last = None;
     let _ = wake.send(Msg::Read);
     while let Ok(msg) = rx.recv() {
-        if let Msg::Press(b) = msg {
-            press(current.as_ref().map(|c| &c.0), b);
+        if command(current.as_ref().map(|c| &c.0), msg) {
             continue;
         }
         // The events come in bursts with half-filled properties: wait for the burst to end.
         while let Ok(more) = rx.recv_timeout(Duration::from_millis(100)) {
-            if let Msg::Press(b) = more {
-                press(current.as_ref().map(|c| &c.0), b);
-            }
+            command(current.as_ref().map(|c| &c.0), more);
         }
         let session = manager.GetCurrentSession().ok();
         if session.as_ref() != current.as_ref().map(|c| &c.0) {
-            if let Some((old, a, b)) = current.take() {
+            if let Some((old, a, b, timeline)) = current.take() {
                 let _ = old.RemovePlaybackInfoChanged(a);
                 let _ = old.RemoveMediaPropertiesChanged(b);
+                let _ = old.RemoveTimelinePropertiesChanged(timeline);
             }
             if let Some(s) = &session {
                 let (t1, t2) = (wake.clone(), wake.clone());
@@ -84,7 +118,12 @@ fn run(wake: &Sender<Msg>, rx: &Receiver<Msg>, tell: impl Fn(Option<Track>)) -> 
                     let _ = t2.send(Msg::Read);
                     Ok(())
                 }));
-                current = Some((s.clone(), a.unwrap_or(0), b.unwrap_or(0)));
+                let tx = wake.clone();
+                let timeline = s.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                    let _ = tx.send(Msg::Read);
+                    Ok(())
+                }));
+                current = Some((s.clone(), a.unwrap_or(0), b.unwrap_or(0), timeline.unwrap_or(0)));
             }
         }
         let track = session.and_then(|s| read(&s).ok()).filter(|t| !t.title.is_empty());
@@ -96,12 +135,39 @@ fn run(wake: &Sender<Msg>, rx: &Receiver<Msg>, tell: impl Fn(Option<Track>)) -> 
     Ok(())
 }
 
+fn command(session: Option<&Session>, msg: Msg) -> bool {
+    match msg {
+        Msg::Read => return false,
+        Msg::Press(button) => press(session, button),
+        Msg::Seek { source, position } => {
+            if let Some(session) = session
+                && session.SourceAppUserModelId().is_ok_and(|id| id == source.as_str())
+                && session.GetPlaybackInfo().and_then(|info| info.Controls())
+                    .and_then(|controls| controls.IsPlaybackPositionEnabled()).unwrap_or(false)
+            {
+                let _ = session.TryChangePlaybackPositionAsync(position);
+            }
+        }
+    }
+    true
+}
+
 fn press(session: Option<&Session>, b: Button) {
     let Some(s) = session else { return };
     // (the player may refuse; its events say what happened)
     let _ = match b {
         Button::Previous => s.TrySkipPreviousAsync(),
-        Button::PlayPause => s.TryTogglePlayPauseAsync(),
+        Button::PlayPause => {
+            let Ok(info) = s.GetPlaybackInfo() else { return };
+            let Ok(controls) = info.Controls() else { return };
+            if controls.IsPlayPauseToggleEnabled().unwrap_or(false) {
+                s.TryTogglePlayPauseAsync()
+            } else if info.PlaybackStatus().ok() == Some(Status::Playing) {
+                s.TryPauseAsync()
+            } else {
+                s.TryPlayAsync()
+            }
+        }
         Button::Next => s.TrySkipNextAsync(),
     };
 }
@@ -113,11 +179,38 @@ fn read(s: &Session) -> Result<Track> {
     Ok(Track {
         title: props.Title()?.to_string(),
         artist: props.Artist()?.to_string(),
+        source: s.SourceAppUserModelId().unwrap_or_default().to_string(),
+        timeline: read_timeline(s, info.PlaybackRate().and_then(|rate| rate.Value()).unwrap_or(1.0), c.IsPlaybackPositionEnabled().unwrap_or(false)),
         playing: info.PlaybackStatus()? == Status::Playing,
         can_previous: c.IsPreviousEnabled()?,
         can_toggle: c.IsPlayPauseToggleEnabled()? || c.IsPlayEnabled()? || c.IsPauseEnabled()?,
         can_next: c.IsNextEnabled()?,
-        art: props.Thumbnail().and_then(|t| bytes(&t)).unwrap_or_default(),
+        art: props.Thumbnail().and_then(|t| bytes(&t)).unwrap_or_default().into(),
+    })
+}
+
+fn read_timeline(session: &Session, rate: f64, can_seek: bool) -> Option<Timeline> {
+    let timeline = session.GetTimelineProperties().ok()?;
+    let start = timeline.StartTime().ok()?.Duration;
+    let end = timeline.EndTime().ok()?.Duration;
+    let length = end.checked_sub(start)?;
+    if length <= 0 {
+        return None;
+    }
+    let position = timeline.Position().ok()?.Duration.clamp(start, end);
+    let updated = timeline.LastUpdatedTime().ok()?.UniversalTime;
+    let seek = if can_seek {
+        let min = timeline.MinSeekTime().ok().map_or(start, |value| value.Duration);
+        let max = timeline.MaxSeekTime().ok().map_or(end, |value| value.Duration);
+        // Some players publish a duration but leave both seek bounds at zero.
+        if min == 0 && max == 0 { Some((start, end)) } else { (min < max).then_some((min, max)) }
+    } else {
+        None
+    };
+    Some(Timeline {
+        start, end, position, updated, seek,
+        rate: if rate.is_finite() { rate } else { 1.0 },
+        observed: if updated > 0 { UNIX_EPOCH } else { SystemTime::now() },
     })
 }
 
