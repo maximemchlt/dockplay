@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use crate::language::Language;
 use rf_glass::LookParams;
 use serde_json::Value;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -14,7 +15,7 @@ pub struct Look {
     pub solid: bool,
     pub adaptive: bool,
     radius: f32,
-    pub french: bool,
+    pub language: Language,
     pub font: String,
     pub text: f32,
     pub glass: LookParams,
@@ -85,7 +86,7 @@ fn parse(v: &Value, settings: &toml::Table, dark: bool) -> Look {
         adaptive: enabled("dock_adaptive_tone"),
         radius: settings.get("dock_corner_radius").and_then(toml::Value::as_integer)
             .unwrap_or(24).clamp(0, 48) as f32,
-        french: v["language"].as_str().is_some_and(|l| l.starts_with("fr")),
+        language: Language::from_code(v["language"].as_str()),
         font: v["font"].as_str().unwrap_or("Segoe UI").to_string(),
         text: v["text_percent"].as_f64().unwrap_or(100.0).clamp(50.0, 200.0) as f32 / 100.0,
         glass: LookParams { frost: glass("frost", d.frost), tint: glass("tint", d.tint), refraction: glass("refraction", d.refraction), saturation: glass("saturation", d.saturation) },
@@ -113,7 +114,9 @@ mod tests {
     fn a_look_is_read_and_a_missing_or_odd_one_still_gives_something_to_draw() {
         let settings = toml::Table::new();
         let l = parse(&serde_json::json!({"theme":"black","language":"fr-FR","material":"solid","text_percent":125,"glass":{"frost":10}}), &settings, false);
-        assert!(!l.dark && !l.solid && l.french);
+        assert!(!l.dark && !l.solid && l.language == Language::French);
+        let ko = parse(&serde_json::json!({"language":"ko-KR"}), &settings, false);
+        assert_eq!(ko.language, Language::Korean);
         assert_eq!((l.text, l.glass.frost, l.glass.tint), (1.25, 10.0, LookParams::DEFAULT.tint));
         assert_eq!(l.ink, [0.0, 0.0, 0.0, 0.9]);
         let none = parse(&Value::Null, &settings, true);

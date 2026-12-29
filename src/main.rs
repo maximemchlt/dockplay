@@ -4,6 +4,7 @@
 mod dock;
 mod draw;
 mod look;
+mod language;
 mod media;
 mod source;
 
@@ -837,7 +838,7 @@ const SOURCE: usize = 1000;
 
 /// The right click's menu. The app is not borrowed while it is open: its messages go on.
 fn menu(hwnd: HWND) {
-    let french = APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.look.french));
+    let text = APP.with(|a| a.borrow().as_ref().map(|a| a.look.language).unwrap_or_default()).menu();
     let on = autostart();
     let mut sources = sources();
     let mut players = media::PLAYERS.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -849,10 +850,10 @@ fn menu(hwnd: HWND) {
     let chosen = chosen.flatten().filter(|c| players.contains(c));
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let (start, quit) = if french { (w!("Démarrer avec Windows"), w!("Quitter")) } else { (w!("Start with Windows"), w!("Quit")) };
+        let (start, quit) = (HSTRING::from(text.start), HSTRING::from(text.quit));
         let checked = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
         if players.len() > 1 {
-            let _ = AppendMenuW(m, checked(chosen.is_none()), PLAYER - 1, if french { w!("Lecteur : automatique") } else { w!("Player: automatic") });
+            let _ = AppendMenuW(m, checked(chosen.is_none()), PLAYER - 1, &HSTRING::from(text.automatic));
             for (i, player) in players.iter().enumerate() {
                 let _ = AppendMenuW(m, checked(chosen.as_ref() == Some(player)), PLAYER + i, &label(player));
             }
@@ -866,10 +867,10 @@ fn menu(hwnd: HWND) {
                 let _ = AppendMenuW(list, checked(*on) | last, SOURCE + i, &label(player));
             }
             // (it goes with the menu)
-            let _ = AppendMenuW(m, MF_POPUP, list.0 as usize, if french { w!("Sources affichées") } else { w!("Shown sources") });
+            let _ = AppendMenuW(m, MF_POPUP, list.0 as usize, &HSTRING::from(text.sources));
         }
-        let _ = AppendMenuW(m, if on { MF_CHECKED } else { MF_UNCHECKED }, 1, start);
-        let _ = AppendMenuW(m, MF_STRING, 2, quit);
+        let _ = AppendMenuW(m, if on { MF_CHECKED } else { MF_UNCHECKED }, 1, &start);
+        let _ = AppendMenuW(m, MF_STRING, 2, &quit);
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
         // (without this a click elsewhere does not close the menu)
