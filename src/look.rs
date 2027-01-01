@@ -117,6 +117,8 @@ mod tests {
         assert!(!l.dark && !l.solid && l.language == Language::French);
         let ko = parse(&serde_json::json!({"language":"ko-KR"}), &settings, false);
         assert_eq!(ko.language, Language::Korean);
+        let pt = parse(&serde_json::json!({"language":"pt-BR"}), &settings, false);
+        assert_eq!(pt.language, Language::PortugueseBrazil);
         assert_eq!((l.text, l.glass.frost, l.glass.tint), (1.25, 10.0, LookParams::DEFAULT.tint));
         assert_eq!(l.ink, [0.0, 0.0, 0.0, 0.9]);
         let none = parse(&Value::Null, &settings, true);

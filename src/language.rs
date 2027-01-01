@@ -6,6 +6,7 @@ pub enum Language {
     English,
     French,
     Korean,
+    PortugueseBrazil,
 }
 
 pub struct MenuText {
@@ -20,6 +21,7 @@ impl Language {
         match code.unwrap_or_default().trim().split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase().as_str() {
             "fr" => Self::French,
             "ko" => Self::Korean,
+            "pt" => Self::PortugueseBrazil,
             _ => Self::English,
         }
     }
@@ -29,6 +31,7 @@ impl Language {
             Self::English => MenuText { start: "Start with Windows", quit: "Quit", automatic: "Player: automatic", sources: "Shown sources" },
             Self::French => MenuText { start: "Démarrer avec Windows", quit: "Quitter", automatic: "Lecteur : automatique", sources: "Sources affichées" },
             Self::Korean => MenuText { start: "Windows 시작 시 실행", quit: "종료", automatic: "플레이어: 자동", sources: "표시할 소스" },
+            Self::PortugueseBrazil => MenuText { start: "Iniciar com o Windows", quit: "Sair", automatic: "Reprodutor: automático", sources: "Fontes exibidas" },
         }
     }
 }
@@ -44,6 +47,12 @@ mod tests {
             assert_eq!(lang, Language::Korean);
             let menu = lang.menu();
             assert_eq!([menu.start, menu.quit, menu.automatic, menu.sources], ["Windows 시작 시 실행", "종료", "플레이어: 자동", "표시할 소스"]);
+        }
+        for tag in ["pt", "pt-BR", "PT_br"] {
+            let lang = Language::from_code(Some(tag));
+            assert_eq!(lang, Language::PortugueseBrazil);
+            let menu = lang.menu();
+            assert_eq!([menu.start, menu.quit, menu.automatic, menu.sources], ["Iniciar com o Windows", "Sair", "Reprodutor: automático", "Fontes exibidas"]);
         }
         assert_eq!(Language::from_code(Some("fr-FR")).menu().quit, "Quitter");
         for tag in [None, Some("system"), Some("de-DE"), Some("korean-invalid")] {
